@@ -1,20 +1,29 @@
 # /// script
 # dependencies = ["trimesh", "numpy", "scipy", "networkx", "shapely", "embreex", "rtree"]
 # ///
-"""Generate break-away support fins for a part standing in print orientation.
+"""Generate break-away support shells for a part standing in print orientation.
 
 Reads an oriented mesh (z = 0 is the build plate) and writes a JSON description of
-the fins, their contact tines and their flared bases, which src/supported.py turns
-into solids next to the part.
+the support walls, their contact tines and their flared feet, which
+src/supported.py turns into solids next to the part.
 
-Concept (from the spec):
-  * thin vertical fins rise toward the overhang and stop CLEARANCE short of the part,
-  * narrow contact tines, one layer tall, bridge that gap so only they touch the part,
-  * fins that end beside a part wall are tied to it by tines: TINES_NEAR_BASE close
-    together near the fin's base, then one every UPPER_TINE_EVERY layers,
-  * fins have rounded top corners,
-  * fins that start on the build plate stand on a wide elliptical foot BASE_T thick;
-    fins standing on the part get no foot, only tines underneath.
+Concept:
+  * under each overhang that needs support, a hollow shell: thin vertical walls
+    along the outline of the area, with inner walls only where the ceiling would
+    otherwise bridge more than WALL_PITCH,
+  * tall shells branch like a tree: a few posts, at corners and crossings, carry
+    everything; the rest of each wall hangs from them at 45 degrees, along the wall
+    itself or through the walls it crosses, and a continuous band runs under the
+    ceiling,
+  * the walls stop one layer (VGAP) below the part and CLEARANCE beside it;
+    narrow contact tines, one layer tall, bridge that gap so only they touch,
+  * walls that end beside a part wall are tied to it by tines: TINES_NEAR_BASE
+    close together near the base, then one every UPPER_TINE_EVERY layers,
+  * walls have rounded top corners,
+  * walls that start on the build plate stand on a wide elliptical foot, BASE_T
+    thick; walls standing on the part get no foot, only tines underneath,
+  * horizontal holes up to HOLE_OK across print unsupported; larger ones up to
+    HOLE_MAX get one thin wall along their axis, with the same tines.
 
 usage: uv run tools/fins.py ORIENTED.stl OUT.json
 """
@@ -28,38 +37,56 @@ import trimesh
 from scipy.spatial import cKDTree
 from shapely import affinity, contains_xy
 from shapely.geometry import LineString, MultiPoint, Point, Polygon, box
-from shapely.ops import unary_union
+from shapely.ops import nearest_points, unary_union
 
 # ---- spec -----------------------------------------------------------------------
-LAYER = 0.2             # layer height the tines are sized for
-CLEARANCE = 0.2         # fin-to-part gap, every direction
+LAYER = 0.16            # layer height the tines are sized for
+FIRST_LAYER = 0.2       # first layer height (the slicers' default with 0.16 layers)
+CLEARANCE = 0.2         # support-to-part gap, sideways
+VGAP = LAYER            # support-to-part gap above and below: one layer
 TINE_H = LAYER          # tine height: one layer
 TINE_W = 0.6            # tine width (spec: 0.4-0.8)
-TINES_NEAR_BASE = 8     # wall tines in the fin's lowest part (spec: 7-8)
+TINES_NEAR_BASE = 8     # wall tines in the wall's lowest part (spec: 7-8)
 BASE_TINE_EVERY = 2     # ... one every 2 layers there
 UPPER_TINE_EVERY = 5    # above that, one wall tine every 5 layers
-BASE_T = 1.0            # flared foot thickness
+BASE_T = FIRST_LAYER + 2 * LAYER   # flared foot: three layers
 # ---- choices the spec leaves open -----------------------------------------------
-FIN_T = 0.8             # fin wall: two lines of a 0.4 mm nozzle
-FIN_PITCH = 3.5         # fin-to-fin spacing under an overhang
-TOP_TINE_PITCH = 2.0    # contact tines along the fin's top (and bottom)
+FIN_T = 0.8             # wall: two lines of a 0.4 mm nozzle
+HOLE_FIN_T = 0.45       # wall inside a hole: one line
+WALL_PITCH = 4.5        # walls of a shell at most this far apart (the ceiling bridges)
+SHELL_MIN_W = 3.0       # narrower areas get one wall down the middle
+STATION = 12.0          # cross walls under tall shells at most this far apart
+POST_W = 2.4            # post width, along the wall
+TOP_BAND = 1.5          # solid band under the ceiling, above the branches
+BRANCH_D = 12.0         # branches start at most this far below the ceiling; lower, only posts
+ARCH_MIN_FIN = 4.0      # walls shorter than this do not branch
+TOP_TINE_PITCH = 2.0    # contact tines along the wall's top (and bottom)
 TOP_ROUND = 1.0         # radius of the rounded top corners
-BASE_FLARE = 1.5        # foot reaches this far past the fin ends
-BASE_W = 2.8            # foot width across the fin: wide, yet clear of the next fin
+BASE_FLARE = 1.5        # foot reaches this far past the wall's plate contact
+BASE_W = 2.8            # foot width across the wall
 OVERHANG_DEG = 45.0     # faces flatter than this from horizontal need support
 CANTILEVER = 1.0        # a ledge this wide prints unsupported
-BRIDGE_MAX = 5.0        # a ceiling held on both sides bridges this far (Hubs FDM guide)
-MIN_FIN_H = 0.6         # shorter fins than this are not made
+BRIDGE_MAX = 5.0        # a ceiling held on both sides bridges this far
+MIN_FIN_H = 0.6         # shorter walls than this are not made
 MAX_TINE_GAP = 0.8      # tines longer than this are not made
-TALL = 15.0             # above this height fins run along a band, not across it...
-TALL_BRACE = 12.0       # ...tied together by cross ribs this far apart
-HOLE_MAX = 10.0         # a horizontal round hole this wide prints unsupported
-STEP = 0.25             # sampling step along a fin
+HOLE_OK = 7.0           # a horizontal round hole this wide prints unsupported
+HOLE_MAX = 10.0         # ... up to this, a hole gets one thin wall; above, a shell
+OUTLINE_TOL = 0.06      # wall outlines are simplified this far, toward the inside
+STEP = 0.25             # sampling step along a wall
+DEBUG_BRANCH = False   # log the tree step (tools debugging)
 RES = 0.25              # raster step of the bridging test
+ZS = CLEARANCE / VGAP   # z stretch that turns the (0.2, 0.2, 0.16) gap into a sphere
 
 
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
+
+
+def on_grid(z):
+    """the first layer boundary at or above z."""
+    if z <= FIRST_LAYER:
+        return FIRST_LAYER if z > 1e-6 else 0.0
+    return FIRST_LAYER + math.ceil((z - FIRST_LAYER) / LAYER - 1e-6) * LAYER
 
 
 class Part:
@@ -70,23 +97,30 @@ class Part:
         self.ray = trimesh.ray.ray_pyembree.RayMeshIntersector(m)
         self.top = m.bounds[1, 2] + 5
         self.pq = trimesh.proximity.ProximityQuery(m)
+        # clearance is measured with z stretched by ZS, so a gap of VGAP above or
+        # below and CLEARANCE beside both read as CLEARANCE
+        ms = m.copy()
+        ms.vertices[:, 2] *= ZS
+        self.ms = ms
+        self.pqs = trimesh.proximity.ProximityQuery(ms)
         # dense surface samples: points farther than NEAR from all of them are
         # surely more than CLEARANCE from the part, and skip the exact query
-        n = int(min(3e6, m.area / 0.25 ** 2))
-        samp, _ = trimesh.sample.sample_surface_even(m, n)
-        self.kd = cKDTree(np.vstack([samp, m.vertices]))
+        n = int(min(3e6, ms.area / 0.25 ** 2))
+        samp, _ = trimesh.sample.sample_surface_even(ms, n)
+        self.kd = cKDTree(np.vstack([samp, ms.vertices]))
         self.near = 0.6
 
     def clearance(self, pts):
-        """distance from points to the part, negative inside it (exact near the part;
-        a lower bound of at least NEAR - 0.35 elsewhere)."""
-        pts = np.asarray(pts, float).reshape(-1, 3)
+        """stretched distance from points to the part, negative inside it (exact
+        near the part; a lower bound of at least NEAR - 0.35 elsewhere)."""
+        pts = np.asarray(pts, float).reshape(-1, 3).copy()
+        pts[:, 2] *= ZS
         dk, _ = self.kd.query(pts, distance_upper_bound=self.near)
         out = np.full(len(pts), self.near)
         close = np.nonzero(np.isfinite(dk))[0]
         for i in range(0, len(close), 5000):
             idx = close[i:i + 5000]
-            out[idx] = -self.pq.signed_distance(pts[idx])
+            out[idx] = -self.pqs.signed_distance(pts[idx])
         return out
 
     # all crossings of vertical rays through xy, sorted by z
@@ -143,6 +177,34 @@ def free_interval(col, z):
             return None
         below = b
     return (below, math.inf)
+
+
+def one_sided(pts, tol, below):
+    """drop vertices of a polyline (x increasing) while the result stays on one
+    side of it (below or above) and within tol of it."""
+    pts = np.asarray(pts, float)
+    keep = [0]
+
+    def rec(i, j):
+        if j <= i + 1:
+            return
+        x0, z0 = pts[i]
+        x1, z1 = pts[j]
+        xs = pts[i + 1:j, 0]
+        zl = z0 + (z1 - z0) * (xs - x0) / max(x1 - x0, 1e-12)
+        dz = pts[i + 1:j, 1] - zl              # > 0: the vertex lies above the chord
+        bad = (dz < -1e-9) if below else (dz > 1e-9)
+        far = np.abs(dz) > tol
+        worst = bad | far
+        if worst.any():
+            k = i + 1 + int(np.argmax(np.where(worst, np.abs(dz) + 1, 0)))
+            rec(i, k)
+            keep.append(k)
+            rec(k, j)
+
+    rec(0, len(pts) - 1)
+    keep.append(len(pts) - 1)
+    return pts[sorted(set(keep))]
 
 
 # ---- which overhangs need support -------------------------------------------------
@@ -269,17 +331,19 @@ def needs_support(P, R):
     return cells.buffer(1.0).intersection(fp).buffer(0)
 
 
-# ---- fins -------------------------------------------------------------------------
+# ---- walls ------------------------------------------------------------------------
 class FinMaker:
     def __init__(self, P):
         self.P = P
         self.fins = []
         self.boxes = []
         self.bases = []
+        self.pending = []
+        self.t = FIN_T
 
     def probes(self, p, u, v, along):
-        """points around a fin slab at p: centre, then its sides and ends, CLEARANCE out."""
-        w = FIN_T / 2 + CLEARANCE
+        """points around a wall slab at p: centre, then its sides and ends, CLEARANCE out."""
+        w = self.t / 2 + CLEARANCE
         out = [p]
         for a in along:
             for b in (-w, 0.0, w):
@@ -306,14 +370,18 @@ class FinMaker:
             bot = max(bot, f[0])
             top = min(top, f[1])
         on_bed = bot < 1e-3
-        b = 0.0 if on_bed else bot + CLEARANCE
-        t = top - CLEARANCE
+        # a wall that rests on a ledge beside it, over a drop under its centre,
+        # would start in mid-air: its bottom must be within tine reach of the floor
+        if not on_bed and bot - zb > MAX_TINE_GAP - VGAP:
+            return None
+        b = 0.0 if on_bed else bot + VGAP
+        t = top - VGAP
         if t - b < MIN_FIN_H:
             return None
         return (b, t, on_bed, zt, zb)
 
-    def fin_on_line(self, a, b, faces):
-        """fins along the segment a-b, under the region with these faces."""
+    def fin_on_line(self, a, b, faces, kind="inner"):
+        """walls along the segment a-b, under the region with these faces."""
         a = np.asarray(a, float)
         b = np.asarray(b, float)
         L = np.linalg.norm(b - a)
@@ -344,17 +412,16 @@ class FinMaker:
                     abs(slabs[j + 1][0] - slabs[j][0]) < 2.0:
                 j += 1
             self.make_fin(a, u, v, s[i:j + 1], h, slabs[i:j + 1], faces,
-                          lo=s[i] - h, hi=s[j] + h,
-                          lo_open=(i > 0), hi_open=(j < n - 1))
+                          lo=s[i] - h, hi=s[j] + h, kind=kind)
             i = j + 1
 
     def refine_end(self, a, u, v, s_in, s_out, faces, sl):
-        """move a fin end outward from s_in toward s_out while the end slab's whole
-        height keeps CLEARANCE from the part."""
+        """move a wall end outward from s_in toward s_out while the end slab's whole
+        height keeps its gap from the part."""
         sgn = 1.0 if s_out > s_in else -1.0
         zm = 0.5 * (sl[0] + sl[1])
-        need_lo = sl[0] if sl[2] else sl[0] - CLEARANCE   # air needed below the fin...
-        need_hi = sl[1] + CLEARANCE                       # ...and above it
+        need_lo = sl[0] if sl[2] else sl[0] - VGAP   # air needed below the wall...
+        need_hi = sl[1] + VGAP                       # ...and above it
         ok, bad = s_in, s_out
         for _ in range(6):
             mid = 0.5 * (ok + bad)
@@ -371,52 +438,87 @@ class FinMaker:
                 bad = mid
         return ok
 
-    def make_fin(self, a, u, v, s, h, slabs, faces, lo, hi, lo_open, hi_open):
+    @staticmethod
+    def profile(s, h, slabs, lo, hi):
+        """the wall's outline in (along, z): its top under the ceiling, its bottom
+        on the floor, as few straight edges as keep it inside the slabs."""
+        n = len(s)
+        top = [(lo, slabs[0][1])]
+        bot = [(lo, slabs[0][0])]
+        for i in range(n):
+            top.append((s[i], slabs[i][1]))
+            bot.append((s[i], slabs[i][0]))
+            if i + 1 < n:
+                top.append((s[i] + h, min(slabs[i][1], slabs[i + 1][1])))
+                bot.append((s[i] + h, max(slabs[i][0], slabs[i + 1][0])))
+        top.append((hi, slabs[-1][1]))
+        bot.append((hi, slabs[-1][0]))
+        top = one_sided(np.array(top), OUTLINE_TOL, below=True)
+        bot = one_sided(np.array(bot), OUTLINE_TOL, below=False)
+        ring = [tuple(p) for p in top] + [tuple(p) for p in bot[::-1]]
+        prof = Polygon(ring).buffer(0)
+        if prof.is_empty:
+            return None
+        if prof.geom_type != "Polygon":
+            prof = max(prof.geoms, key=lambda g: g.area)
+        return prof
+
+    @staticmethod
+    def top_at(prof, si):
+        line = LineString([(si, -1), (si, 1e4)]).intersection(prof)
+        return line.bounds[3] if not line.is_empty else None
+
+    @staticmethod
+    def bot_at(prof, si):
+        line = LineString([(si, -1), (si, 1e4)]).intersection(prof)
+        return line.bounds[1] if not line.is_empty else None
+
+    def make_fin(self, a, u, v, s, h, slabs, faces, lo, hi, kind):
         lo = self.refine_end(a, u, v, lo + h, lo - h, faces, slabs[0])
         hi = self.refine_end(a, u, v, hi - h, hi + h, faces, slabs[-1])
         if hi - lo < 0.8:
             return
-        rects = []
-        for si, sl in zip(s, slabs):
-            x0 = max(lo, si - h)
-            x1 = min(hi, si + h)
-            if si == s[0]:
-                x0 = lo
-            if si == s[-1]:
-                x1 = hi
-            rects.append(box(x0, sl[0], x1, sl[1]))
-        prof = unary_union(rects).buffer(0.001).buffer(-0.001).simplify(0.02)
-        if prof.geom_type != "Polygon":
-            prof = max(prof.geoms, key=lambda g: g.area)
-        H = max(sl[1] for sl in slabs) - min(sl[0] for sl in slabs)
+        prof = self.profile(s, h, slabs, lo, hi)
+        if prof is None:
+            return
+        H = prof.bounds[3] - prof.bounds[1]
         r = min(TOP_ROUND, 0.3 * (hi - lo), 0.35 * H)
         if r > 0.15:
-            rounded = prof.buffer(-r, 8).buffer(r, 8)
+            rounded = prof.buffer(-r, quad_segs=2).buffer(r, quad_segs=2)
             if not rounded.is_empty:
                 zlow = max(sl[0] for sl in slabs) + r + 0.05
                 keep = prof.intersection(box(lo - 1, -1, hi + 1, zlow))
                 prof2 = unary_union([rounded, keep]).buffer(0)
                 if prof2.geom_type == "Polygon" and prof2.area > 0.6 * prof.area:
-                    prof = prof2.simplify(0.02)
+                    prof = prof2
+        self.pending.append(dict(a=a, u=u, prof=prof, lo=lo, hi=hi, r=r, faces=faces,
+                                 t=self.t, kind=kind))
+
+    def finish_region(self, branch):
+        """branch the region's walls into a tree, then cut each clear of the part
+        and give it its tines and feet."""
+        walls, self.pending = self.pending, []
+        if branch:
+            cut = branch_walls(walls)
+        else:
+            cut = [(w, w["prof"], []) for w in walls]
+        for w, prof, cols in cut:
+            self.t = w["t"]
+            self.emit(w["a"], w["u"], prof, w["faces"], w["r"], cols)
+
+    def emit(self, a, u, prof, faces, r, foot_pts):
         prof = self.clear_profile(a, u, prof)
         if prof is None:
             return
+        prof = prof.simplify(0.005)
         lo, hi = prof.bounds[0], prof.bounds[2]
-        self.fins.append(dict(o=a.tolist(), u=u.tolist(), t=FIN_T,
+        self.fins.append(dict(o=a.tolist(), u=u.tolist(), t=self.t,
                               poly=[list(map(float, c)) for c in prof.exterior.coords[:-1]]))
         fi = len(self.fins) - 1
         n_boxes = len(self.boxes)
+        t_ = self.t
 
-        def prof_top(si):
-            line = LineString([(si, -1), (si, 1e4)]).intersection(prof)
-            return line.bounds[3] if not line.is_empty else None
-
-        def prof_bot(si):
-            line = LineString([(si, -1), (si, 1e4)]).intersection(prof)
-            return line.bounds[1] if not line.is_empty else None
-
-        # contact tines on top and, where the fin stands on the part, underneath
-        # on the flat crest, between the rounded corners
+        # contact tines on top, on the flat crest between the rounded corners
         rr = r if r > 0.15 else 0.0
         c0, c1 = lo + rr + TINE_W / 2 + 0.05, hi - rr - TINE_W / 2 - 0.05
         if c1 - c0 < 0.1:
@@ -427,21 +529,29 @@ class FinMaker:
         cols = self.P.columns(np.array([a + t * u for t in ts]))
         for t, col in zip(ts, cols):
             i, zt = region_hit(col, faces)
-            ft = prof_top(t)
+            ft = self.top_at(prof, t)
             if i is not None and ft is not None and 0 < zt - ft <= MAX_TINE_GAP:
-                self.box(a, u, t, (ft - 0.1, zt + 0.05), TINE_W, FIN_T, fi)
-            fb = prof_bot(t)
-            if fb is not None and fb > 1e-3 and i is not None:
-                f = free_interval(col, fb + 1e-3)
-                if f is not None and 0 < fb - f[0] <= MAX_TINE_GAP:
-                    self.box(a, u, t, (f[0] - 0.05, fb + 0.1), TINE_W, FIN_T, fi)
-        # wall tines at ends that stop beside the part
+                self.box(a, u, t, (ft - 0.1, zt + 0.05), TINE_W, t_, fi)
+        # contact tines underneath, where the wall stands on the part: along its
+        # bottom, and under each post
+        bs = sorted(set([round(x, 3) for x in ts] +
+                        [round(min(max(c, lo + 0.4), hi - 0.4), 3) for c in foot_pts]))
+        bs = [x for k, x in enumerate(bs) if k == 0 or x - bs[k - 1] > TINE_W + 0.2]
+        cols = self.P.columns(np.array([a + t * u for t in bs]))
+        for t, col in zip(bs, cols):
+            fb = self.bot_at(prof, t)
+            if fb is None or fb <= 1e-3:
+                continue
+            f = free_interval(col, fb + 1e-3)
+            if f is not None and 0 < fb - f[0] <= MAX_TINE_GAP:
+                self.box(a, u, t, (f[0] - 0.05, fb + 0.1), TINE_W, t_, fi)
+        # wall tines at ends that stop beside the part, on whole layers
         for end, sgn in ((lo, -1.0), (hi, 1.0)):
-            fb = prof_bot(end - sgn * 0.05)
-            ft = prof_top(end - sgn * 0.05)
+            fb = self.bot_at(prof, end - sgn * 0.05)
+            ft = self.top_at(prof, end - sgn * 0.05)
             if fb is None or ft is None:
                 continue
-            zs = [fb + LAYER * (1 + BASE_TINE_EVERY * k) for k in range(TINES_NEAR_BASE)]
+            zs = [on_grid(fb + LAYER * (1 + BASE_TINE_EVERY * k)) for k in range(TINES_NEAR_BASE)]
             z = zs[-1] + LAYER * UPPER_TINE_EVERY
             while z < ft - 0.3:
                 zs.append(z)
@@ -449,8 +559,8 @@ class FinMaker:
             zs = [z for z in zs if z + TINE_H <= ft - 0.1]
             if not zs:
                 continue
-            # the fin's real edge at each tine's height (the clearance pass may have
-            # cut the end back unevenly)
+            # the wall's real edge at each tine's height (branches and the clearance
+            # pass leave the end uneven)
             edges = []
             for z in zs:
                 seg = LineString([(lo - 1, z + TINE_H / 2), (hi + 1, z + TINE_H / 2)]).intersection(prof)
@@ -466,18 +576,20 @@ class FinMaker:
             dist = self.P.horizontal(o, d) - 0.05
             for z, e, dd in zip(zs, edges, dist):
                 if dd <= CLEARANCE + 0.15:
-                    s0, s1 = (e - 0.1, e + dd + 0.05) if sgn > 0 else (e - dd - 0.05, e + 0.1)
+                    # 0.3 mm into the wall: its end may slope where it branches
+                    s0, s1 = (e - 0.3, e + dd + 0.05) if sgn > 0 else (e - dd - 0.05, e + 0.3)
                     c = 0.5 * (s0 + s1)
                     self.box(a, u, c, (z, z + TINE_H), s1 - s0, TINE_W, fi)
-        # a fin with no tine would print loose: drop it
+        # a wall with no tine would print loose: drop it
         if not any(b["fin"] == fi for b in self.boxes[n_boxes:]):
             self.fins.pop()
             return
-        # flared foot under the part of the fin that stands on the plate
-        bed = [si for si, sl in zip(s, slabs) if sl[2]]
-        if bed:
-            b0, b1 = min(bed) - h, max(bed) + h
-            b0, b1 = max(b0, lo), min(b1, hi)
+        # flared foot under each stretch of the wall that stands on the plate
+        bed = prof.intersection(box(lo - 1, -1, hi + 1, 0.005))
+        for g in getattr(bed, "geoms", [bed]):
+            if g.is_empty or g.geom_type != "Polygon":
+                continue
+            b0, b1 = g.bounds[0], g.bounds[2]
             c = a + 0.5 * (b0 + b1) * u
             ra = 0.5 * (b1 - b0) + BASE_FLARE
             ell = affinity.scale(Point(0, 0).buffer(1.0, 24), ra, BASE_W / 2)
@@ -486,7 +598,7 @@ class FinMaker:
             self.bases.append(dict(poly=ell, fin=fi))
 
     def fin_points(self, a, u, prof):
-        """points over a fin's two faces and its edges, with their (s, z)."""
+        """points over a wall's two faces and its edges, with their (s, z)."""
         v3 = np.array([u[1], -u[0], 0.0])
         x0, z0, x1, z1 = prof.bounds
         S, Z = np.meshgrid(np.arange(x0, x1 + 0.2, 0.2), np.arange(z0, z1 + 0.2, 0.2))
@@ -497,23 +609,23 @@ class FinMaker:
         sz.append(np.array([ring.interpolate(j * ring.length / k).coords[0] for j in range(k)]))
         sz = np.vstack(sz)
         pts, back = [], []
-        for off in (-FIN_T / 2, 0.0, FIN_T / 2):
+        for off in (-self.t / 2, 0.0, self.t / 2):
             P3 = np.column_stack([a[0] + sz[:, 0] * u[0], a[1] + sz[:, 0] * u[1], sz[:, 1]]) + off * v3
             pts.append(P3)
             back.append(sz)
         return np.vstack(pts), np.vstack(back)
 
     def clear_profile(self, a, u, prof):
-        """cut a fin back wherever the part comes nearer than CLEARANCE: small details
+        """cut a wall back wherever the part comes nearer than its gap: small details
         such as thread crests can slip between the column probes."""
         for _ in range(6):
             pts, sz = self.fin_points(a, u, prof)
             d = self.P.clearance(pts)
-            bad = d < CLEARANCE
+            bad = d < CLEARANCE - 0.01
             if not bad.any():
                 return prof
             r = np.maximum(CLEARANCE - d[bad] + 0.15, 0.2)
-            cut = unary_union([Point(*q).buffer(rr, 8) for q, rr in zip(sz[bad], r)])
+            cut = unary_union([Point(*q).buffer(rr, quad_segs=2) for q, rr in zip(sz[bad], r)])
             prof = prof.difference(cut).buffer(0)
             if prof.is_empty:
                 return None
@@ -546,72 +658,313 @@ class FinMaker:
                                u=[float(u[0]), float(u[1])], fin=fin))
 
 
-def layout(piece, height):
-    """fin lines (pairs of points) covering a piece of overhang footprint."""
-    rect = piece.minimum_rotated_rectangle
+def branch_walls(walls):
+    """make a region's walls a tree: (wall, outline, post positions) for each piece.
+
+    The points where walls cross (or meet at a corner) are the nodes. A few of them
+    are posts, which stand on the floor and branch out from BRANCH_D below the
+    ceiling. Every other point of a wall may hang at 45 degrees from a node, so the
+    lowest a node's material can start is its shortest path, along the walls, to a
+    post's branching height. Posts are added, worst gap first,
+    until the band under the ceiling (TOP_BAND) is unbroken. Walls shorter than
+    ARCH_MIN_FIN stay solid and act as posts along their whole length."""
+    FB, FT = FinMaker.bot_at, FinMaker.top_at
+    if not walls:
+        return []
+    tall = [w["prof"].bounds[3] - w["prof"].bounds[1] >= ARCH_MIN_FIN and
+            w["hi"] - w["lo"] >= 2 * POST_W + 1.0 for w in walls]
+    if not any(tall):
+        return [(w, w["prof"], []) for w in walls]
+    W = len(walls)
+    segs = [LineString([w["a"] + w["lo"] * w["u"], w["a"] + w["hi"] * w["u"]]) for w in walls]
+
+    def s_of(i, pt):
+        w = walls[i]
+        return float(min(max(np.dot(pt - w["a"], w["u"]), w["lo"]), w["hi"]))
+
+    nodes = []          # dict(m={wall: s}, col=bool)
+    for i in range(W):
+        for j in range(i + 1, W):
+            if abs(float(np.cross(walls[i]["u"], walls[j]["u"]))) < 0.2:
+                continue
+            if segs[i].distance(segs[j]) > 0.3:   # walls that do not overlap hold nothing
+                continue
+            x = segs[i].intersection(segs[j])
+            crossing = not x.is_empty and x.geom_type == "Point"
+            if crossing:
+                pt = np.array([x.x, x.y])
+            else:
+                pi, pj = nearest_points(segs[i], segs[j])
+                pt = np.array([0.5 * (pi.x + pj.x), 0.5 * (pi.y + pj.y)])
+            si, sj = s_of(i, pt), s_of(j, pt)
+            # a real crossing lies inside both walls; walls that only meet at an end
+            # share a corner, not a 0.8 mm square
+            crossing = crossing and all(walls[k]["lo"] + 0.4 <= sk <= walls[k]["hi"] - 0.4
+                                        for k, sk in ((i, si), (j, sj)))
+            nodes.append(dict(m={i: si, j: sj}, col=False, x=crossing))
+    on = [[] for _ in range(W)]
+    for k, n in enumerate(nodes):
+        for i in n["m"]:
+            on[i].append(k)
+    for i in range(W):          # a wall that meets no other stands on its own ends
+        if tall[i] and not on[i]:
+            w = walls[i]
+            for sv in (w["lo"] + POST_W / 2, w["hi"] - POST_W / 2):
+                nodes.append(dict(m={i: sv}, col=True))
+                on[i].append(len(nodes) - 1)
+
+    def hw(k, i):
+        n = nodes[k]
+        if n["col"]:
+            return POST_W / 2
+        return 0.4 if n.get("x") else 0.0     # a real crossing holds a 0.8 mm square
+
+    bcache = {}
+
+    def bottom(i, sv):
+        key = (i, round(sv, 4))
+        if key not in bcache:
+            x0, _, x1, _ = walls[i]["prof"].bounds
+            bcache[key] = FB(walls[i]["prof"], min(max(sv, x0 + 0.01), x1 - 0.01))
+        return bcache[key]
+
+    tcache = {}
+
+    def top(i, sv):
+        key = (i, round(sv, 4))
+        if key not in tcache:
+            x0, _, x1, _ = walls[i]["prof"].bounds
+            tcache[key] = FT(walls[i]["prof"], min(max(sv, x0 + 0.01), x1 - 0.01))
+        return tcache[key]
+
+    def solve():
+        """lowest height each node's material may start at. Posts (and solid walls)
+        stand on the floor, but branch out only from BRANCH_D below the ceiling."""
+        import heapq
+        z = [math.inf] * len(nodes)
+        for k, n in enumerate(nodes):
+            src, tops = [], []
+            for i, sv in n["m"].items():
+                if n["col"] or not tall[i]:
+                    b = bottom(i, sv)
+                    if b is not None:
+                        src.append(b)
+                t = top(i, sv)
+                if t is not None:
+                    tops.append(t)
+            if src:
+                z[k] = max(min(src), (min(tops) if tops else -math.inf) - BRANCH_D)
+        heap = [(z[k], k) for k in range(len(nodes)) if z[k] < math.inf]
+        heapq.heapify(heap)
+        order = {i: sorted(on[i], key=lambda k: nodes[k]["m"][i]) for i in range(W)}
+        pos = {}
+        for i, ks in order.items():
+            for idx, k in enumerate(ks):
+                pos[(k, i)] = idx
+        while heap:
+            zk, k = heapq.heappop(heap)
+            if zk > z[k]:
+                continue
+            for i, sv in nodes[k]["m"].items():
+                if not tall[i]:
+                    continue
+                ks = order[i]
+                idx = pos[(k, i)]
+                for nb in (idx - 1, idx + 1):
+                    if 0 <= nb < len(ks):
+                        k2 = ks[nb]
+                        d = abs(nodes[k2]["m"][i] - sv)
+                        c = zk + max(0.0, d - hw(k, i))
+                        if c < z[k2] - 1e-9:
+                            z[k2] = c
+                            heapq.heappush(heap, (c, k2))
+        return z
+
+    def env(i, z, svals):
+        """lowest height the wall's material may start at, along it: hanging at
+        45 degrees from its nodes, and down to the floor across its posts."""
+        e = np.full(len(svals), math.inf)
+        for k in on[i]:
+            sk = nodes[k]["m"][i]
+            if nodes[k]["col"] or not tall[i]:
+                b = bottom(i, sk)
+                if b is not None:
+                    e = np.where(np.abs(svals - sk) <= hw(k, i) + 1e-6, np.minimum(e, b), e)
+            if z[k] == math.inf:
+                continue
+            e = np.minimum(e, z[k] + np.maximum(0.0, np.abs(svals - sk) - hw(k, i)))
+        return e
+
+    samples = {}
+    for i in range(W):
+        if not tall[i]:
+            continue
+        w = walls[i]
+        sv = np.append(np.arange(w["lo"] + 0.05, w["hi"], 0.5), w["hi"] - 0.05)
+        lim, keep = [], []
+        for x in sv:
+            tp, bt = FT(w["prof"], x), FB(w["prof"], x)
+            if tp is None:
+                continue
+            keep.append(x)
+            lim.append(max(tp - TOP_BAND, bt))
+        samples[i] = (np.array(keep), np.array(lim))
+    tries = [0] * W
+    t_start = time.time()
+    if DEBUG_BRANCH:
+        log(f"    branch: {W} walls, {sum(tall)} tall, {len(nodes)} nodes")
+    for it in range(400):
+        if DEBUG_BRANCH and it % 10 == 0:
+            log(f"    it {it}: {len(nodes)} nodes, {sum(n['col'] for n in nodes)} posts, "
+                f"{sum(tall)} tall, {time.time() - t_start:.1f}s")
+        z = solve()
+        added = False
+        settled = {k for k, n in enumerate(nodes) if n["col"]}   # posts z already counts
+        for i, (sv, lim) in samples.items():
+            if not tall[i] or not len(sv):
+                continue
+            v = env(i, z, sv) - lim
+            m = int(np.argmax(v))
+            if v[m] <= 0.05:
+                continue
+            if DEBUG_BRANCH:
+                log(f"    wall {i} s {sv[m]:.2f} over by {v[m]:.2f} "
+                    f"cols {[round(nodes[k]['m'][i], 2) for k in on[i] if nodes[k]['col']]}")
+            w = walls[i]
+            sw = float(sv[m])
+            if any(nodes[k]["col"] and abs(nodes[k]["m"][i] - sw) <= POST_W / 2 + 0.3
+                   for k in on[i] if k not in settled):
+                added = True             # a post set this round may already help
+                continue
+            if any(nodes[k]["col"] and abs(nodes[k]["m"][i] - sw) <= POST_W / 2 + 0.3
+                   for k in on[i]) or not np.isfinite(v[m]) and tries[i] > 3:
+                if DEBUG_BRANCH:
+                    log(f"    wall {i} kept solid at s {sw:.2f}, over by {v[m]:.2f}, "
+                        f"lim {lim[m]:.2f} env {env(i, z, sv[m:m+1])[0]:.2f}")
+                    for k in on[i]:
+                        log(f"      node {k} s {nodes[k]['m'][i]:.2f} col {nodes[k]['col']} "
+                            f"z {z[k]:.2f} members {[(j, round(x, 2), tall[j]) for j, x in nodes[k]['m'].items()]} "
+                            f"bot {[bottom(j, x) for j, x in nodes[k]['m'].items()]} "
+                            f"top {[top(j, x) for j, x in nodes[k]['m'].items()]}")
+                tall[i] = False          # cannot be helped: keep this wall solid
+                for k in on[i]:
+                    nodes[k]["col"] = True
+                added = True
+                continue
+            tries[i] += 1
+            cand = [k for k in on[i] if not nodes[k]["col"] and abs(nodes[k]["m"][i] - sw) <= 2.5]
+            if cand:
+                k = min(cand, key=lambda k: abs(nodes[k]["m"][i] - sw))
+                nodes[k]["col"] = True
+            else:
+                sc = min(max(sw, w["lo"] + POST_W / 2), w["hi"] - POST_W / 2)
+                nodes.append(dict(m={i: sc}, col=True))
+                on[i].append(len(nodes) - 1)
+            added = True
+        if not added:
+            break
+    z = solve()
+    out = []
+    for i, w in enumerate(walls):
+        cols = [nodes[k]["m"][i] for k in on[i] if nodes[k]["col"]]
+        if not tall[i]:
+            out.append((w, w["prof"], [nodes[k]["m"][i] for k in on[i]]))
+            continue
+        sv = np.arange(w["lo"] - 0.02, w["hi"] + 0.05, 0.05)
+        corners = [nodes[k]["m"][i] + sg * hw(k, i) for k in on[i] for sg in (-1, 1)]
+        sv = np.unique(np.concatenate([sv, [c for c in corners if sv[0] < c < sv[-1]]]))
+        e = env(i, z, sv)
+        e = np.minimum(e, 1e4)
+        e = one_sided(np.column_stack([sv, e]), 0.03, below=False)
+        top = w["prof"].bounds[3] + 1
+        e[:, 1] = np.minimum(e[:, 1], top)
+        allowed = Polygon([tuple(p) for p in e] + [(sv[-1], top), (sv[0], top)]).buffer(0)
+        cut = w["prof"].intersection(allowed)
+        for g in getattr(cut, "geoms", [cut]):
+            if g.geom_type == "Polygon" and g.area > 0.5:
+                out.append((w, g, [c for c in cols if g.bounds[0] <= c <= g.bounds[2]]))
+    return out
+
+
+def frame(g):
+    """long direction, short direction, centre, length and width of a footprint."""
+    rect = g.minimum_rotated_rectangle
     ex = np.array(rect.exterior.coords)
     e1, e2 = ex[1] - ex[0], ex[2] - ex[1]
     l1, l2 = np.linalg.norm(e1), np.linalg.norm(e2)
     if l1 < 1e-6 or l2 < 1e-6:
-        return []
+        return None
     if l1 >= l2:
         ulong, L, W = e1 / l1, l1, l2
     else:
         ulong, L, W = e2 / l2, l2, l1
     vshort = np.array([-ulong[1], ulong[0]])
-    c = np.array(rect.centroid.coords[0])
-    lines = []
-    if L / max(W, 1e-6) >= 1.6:
-        if height <= TALL:      # ribs across the band
-            n = max(1, int(math.floor(L / FIN_PITCH)))
-            offs = (np.arange(n) - (n - 1) / 2) * (L / n)
-            for o in offs:
-                p = c + o * ulong
-                lines.append((p - (W / 2 + 1) * vshort, p + (W / 2 + 1) * vshort))
-        else:                   # long walls along a tall band, braced by cross ribs
-            n = max(1, int(round(W / FIN_PITCH)))
-            offs = (np.arange(n) - (n - 1) / 2) * (W / n)
-            for o in offs:
-                p = c + o * vshort
-                lines.append((p - (L / 2 + 1) * ulong, p + (L / 2 + 1) * ulong))
-            nb = max(1, int(math.floor(L / TALL_BRACE)))
-            for o in (np.arange(nb) - (nb - 1) / 2) * (L / nb):
-                p = c + o * ulong
-                lines.append((p - (W / 2 + 1) * vshort, p + (W / 2 + 1) * vshort))
-    else:                       # a broad area: parallel fins on a common grid
-        x0, y0, x1, y1 = piece.bounds
-        k0 = math.floor(y0 / FIN_PITCH)
-        k1 = math.ceil(y1 / FIN_PITCH)
-        for k in range(k0, k1 + 1):
-            y = (k + 0.5) * FIN_PITCH
-            lines.append((np.array([x0 - 1, y]), np.array([x1 + 1, y])))
+    return ulong, vshort, np.array(rect.centroid.coords[0]), L, W
+
+
+def clip(p, q, area):
     out = []
-    for p, q in lines:
-        seg = LineString([p, q]).intersection(piece.buffer(0.5))
-        for g in getattr(seg, "geoms", [seg]):
-            if g.geom_type == "LineString" and g.length > 0.8:
-                cs = np.array(g.coords)
-                out.append((cs[0], cs[-1]))
+    seg = LineString([p, q]).intersection(area)
+    for g in getattr(seg, "geoms", [seg]):
+        if g.geom_type == "LineString" and g.length > 0.8:
+            cs = np.array(g.coords)
+            out.append((cs[0], cs[-1]))
     return out
 
 
-def pieces(need):
+def shell_walls(need, air):
+    """wall lines (a, b, kind) of a hollow shell under a footprint: its outline,
+    inner walls where the ceiling would bridge too far, and, under tall shells,
+    cross walls every STATION."""
+    lines = []
+    for g in getattr(need, "geoms", [need]):
+        if g.geom_type != "Polygon" or g.area < 0.5:
+            continue
+        fr = frame(g)
+        if fr is None:
+            continue
+        ulong, vshort, c, L, W = fr
+        if W < SHELL_MIN_W:     # too narrow to hollow: one wall down the middle
+            lines += [(p, q, "outline") for p, q in
+                      clip(c - (L / 2 + 1) * ulong, c + (L / 2 + 1) * ulong, g.buffer(0.5))]
+            continue
+        inset = g.buffer(-(FIN_T / 2 + CLEARANCE + 0.05), join_style=2)
+        for poly in getattr(inset, "geoms", [inset]):
+            if poly.geom_type != "Polygon" or poly.area < 0.3:
+                continue
+            poly = poly.simplify(0.4)
+            for ring in [poly.exterior] + list(poly.interiors):
+                cs = np.array(ring.coords)
+                for p, q in zip(cs[:-1], cs[1:]):
+                    if np.linalg.norm(q - p) > 0.8:
+                        lines.append((p, q, "outline"))
+        reach = g.buffer(-0.05)
+        n = int(math.ceil(W / WALL_PITCH))
+        for i in range(1, n):
+            p = c + (i * W / n - W / 2) * vshort
+            lines += [(a, b, "inner") for a, b in
+                      clip(p - (L / 2 + 1) * ulong, p + (L / 2 + 1) * ulong, reach)]
+        if air > ARCH_MIN_FIN:
+            m = int(math.ceil(L / STATION))
+            for j in range(1, m):
+                p = c + (j * L / m - L / 2) * ulong
+                lines += [(a, b, "cross") for a, b in
+                          clip(p - (W / 2 + 1) * vshort, p + (W / 2 + 1) * vshort, reach)]
+    return lines
+
+
+def hole_walls(need):
+    """one thin wall along the axis of a horizontal hole."""
     out = []
     for g in getattr(need, "geoms", [need]):
-        if g.area < 0.5:
+        if g.geom_type != "Polygon" or g.area < 0.3:
             continue
-        rect = g.minimum_rotated_rectangle
-        if g.area / max(rect.area, 1e-9) > 0.55:
-            out.append(g)
+        fr = frame(g)
+        if fr is None:
             continue
-        x0, y0, x1, y1 = g.bounds
-        T = 15.0
-        for x in np.arange(math.floor(x0 / T) * T, x1, T):
-            for y in np.arange(math.floor(y0 / T) * T, y1, T):
-                q = g.intersection(box(x, y, x + T, y + T))
-                for qq in getattr(q, "geoms", [q]):
-                    if qq.geom_type == "Polygon" and qq.area > 0.3:
-                        out.append(qq)
+        ulong, vshort, c, L, W = fr
+        for p, q in clip(c - (L / 2 + 1) * ulong, c + (L / 2 + 1) * ulong, g.buffer(0.3)):
+            out.append((p, q, "hole"))
     return out
 
 
@@ -621,7 +974,7 @@ def main(src, dst):
     regions = overhang_regions(P)
     log(f"{len(regions)} overhang regions")
     F = FinMaker(P)
-    report = []
+    report, holes = [], []
     for R in regions:
         need = needs_support(P, R)
         if need.is_empty:
@@ -629,25 +982,36 @@ def main(src, dst):
         pc = need.representative_point()
         col = P.columns([[pc.x, pc.y]])[0]
         i, zt = region_hit(col, R["faces"])
-        height = zt if zt is not None else R["zmin"]
-        if zt is not None and R["flat"] < 0.5:
-            fi = free_interval(col, zt - 1e-4)
-            if fi is not None and fi[0] > 0 and zt - fi[0] <= HOLE_MAX:
-                log(f"  region z {R['zmin']:.2f} area {R['fp'].area:.1f}: horizontal hole, "
-                    f"{zt - fi[0]:.1f} mm, prints unsupported")
-                continue
+        fi = free_interval(col, zt - 1e-4) if zt is not None else None
+        air = (zt - fi[0]) if fi is not None else (R["zmin"])
+        hole = zt is not None and R["flat"] < 0.5 and fi is not None and fi[0] > 0 \
+            and air <= HOLE_MAX
+        if hole and air <= HOLE_OK:
+            holes.append(dict(z=round(zt, 2), across=round(air, 2), support=False))
+            log(f"  region z {R['zmin']:.2f}: horizontal hole {air:.1f} mm, prints unsupported")
+            continue
         nf = len(F.fins)
-        for piece in pieces(need):
-            for a, b in layout(piece, height):
-                F.fin_on_line(a, b, R["faces"])
+        if hole:
+            F.t = HOLE_FIN_T
+            for a, b, kind in hole_walls(need):
+                F.fin_on_line(a, b, R["faces"], kind)
+            F.finish_region(branch=False)
+            holes.append(dict(z=round(zt, 2), across=round(air, 2), support=True,
+                              fins=len(F.fins) - nf))
+        else:
+            F.t = FIN_T
+            for a, b, kind in shell_walls(need, air):
+                F.fin_on_line(a, b, R["faces"], kind)
+            F.finish_region(branch=True)
         report.append(dict(z=round(R["zmin"], 2), area=round(R["fp"].area, 1),
-                           need=round(need.area, 1), fins=len(F.fins) - nf))
+                           need=round(need.area, 1), hole=bool(hole), fins=len(F.fins) - nf))
         log(f"  region z {R['zmin']:.2f}-{R['zmax']:.2f} area {R['fp'].area:.1f} "
-            f"needs {need.area:.1f} -> {len(F.fins) - nf} fins")
-    # feet: one outline per touching group, kept CLEARANCE from the part near the plate
+            f"needs {need.area:.1f}{' (hole %.1f mm)' % air if hole else ''} "
+            f"-> {len(F.fins) - nf} walls")
+    # feet: one outline per touching group, kept clear of the part near the plate
     bases = []
     if F.bases:
-        keep_out = unary_union([P.section(z) for z in (0.02, 0.5, BASE_T, BASE_T + CLEARANCE)])
+        keep_out = unary_union([P.section(z) for z in (0.02, BASE_T / 2, BASE_T, BASE_T + VGAP)])
         keep_out = keep_out.buffer(CLEARANCE + 0.03)   # + the outline's simplification
         feet = unary_union([b["poly"] for b in F.bases]).difference(keep_out).buffer(0)
         for g in getattr(feet, "geoms", [feet]):
@@ -656,13 +1020,15 @@ def main(src, dst):
                 bases.append(dict(outer=[list(c) for c in g.exterior.coords[:-1]],
                                   holes=[[list(c) for c in r.coords[:-1]] for r in g.interiors],
                                   h=BASE_T))
-    out = dict(spec=dict(clearance=CLEARANCE, tine_h=TINE_H, tine_w=TINE_W, fin_t=FIN_T,
-                         fin_pitch=FIN_PITCH, base_t=BASE_T, tines_near_base=TINES_NEAR_BASE,
+    out = dict(spec=dict(layer=LAYER, first_layer=FIRST_LAYER, clearance=CLEARANCE, vgap=VGAP,
+                         tine_h=TINE_H, tine_w=TINE_W, fin_t=FIN_T, hole_fin_t=HOLE_FIN_T,
+                         wall_pitch=WALL_PITCH, station=STATION, base_t=BASE_T,
+                         tines_near_base=TINES_NEAR_BASE,
                          upper_tine_every_layers=UPPER_TINE_EVERY),
-               fins=F.fins, tines=F.boxes, bases=bases, regions=report)
+               fins=F.fins, tines=F.boxes, bases=bases, regions=report, holes=holes)
     with open(dst, "w") as f:
         json.dump(out, f)
-    log(f"{len(F.fins)} fins, {len(F.boxes)} tines, {len(bases)} feet in {time.time() - t0:.1f}s")
+    log(f"{len(F.fins)} walls, {len(F.boxes)} tines, {len(bases)} feet in {time.time() - t0:.1f}s")
 
 
 if __name__ == "__main__":

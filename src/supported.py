@@ -1,8 +1,9 @@
 """Apertar D1 parts in print orientation with break-away support fins.
 
-The fins come from tools/fins.py (supports/<part>.json): thin walls that stop 0.2 mm
-short of the part, one-layer contact tines across that gap, rounded top corners, and
-an elliptical 1 mm foot under fins that start on the build plate.
+The supports come from tools/fins.py (supports/<part>.json): hollow shells of thin
+walls that branch at 45 degrees under the overhang and stop one layer (0.16 mm)
+below and 0.2 mm beside the part, one-layer contact tines across that gap, rounded
+top corners, and an elliptical three-layer foot under walls that start on the plate.
 """
 import json
 import math

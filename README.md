@@ -1,7 +1,7 @@
 # Apertar D1 – support fins
 
 The [Apertar D1](https://github.com/Apertar-Studio/Apertar-D1) camera parts by
-Apertar Studio, remade with print-ready support fins built in. The ready-to-print
+Apertar Studio, remade with print-ready break-away supports built in. The ready-to-print
 files are in [`output/`](output/).
 
 Each file is one part **already in print orientation** (the orientations in
@@ -12,7 +12,7 @@ Load it as one object and **turn the slicer's own supports off**.
 | --- | --- |
 | `output/3MF/` | slicer (Bambu Studio / OrcaSlicer). Load as one object with several parts. |
 | `output/STL/` | any slicer: one mesh, the part and its supports overlap where the tines touch, and the slicer merges them. |
-| `output/STEP/` | CAD: the part and each fin, tine and foot as separate solids. `Body - supported.step` (134 MB) is too big for git: download it from the Releases page. |
+| `output/STEP/` | CAD: the part and each wall, tine and foot as separate solids. |
 
 Parts with supports: Body, Display Holder, Front Plate MFT Mount, Side Panel Left and
 Right, MFT Support and V-Mount Release Lever. Stack Top, Unmount Button, Unmount
@@ -21,19 +21,30 @@ originals in the upstream repo's `STL` folder.
 
 ## The supports
 
+Under each overhang that needs support stands a hollow **shell**: thin walls along
+the outline of the area, with inner walls only where the ceiling would otherwise
+bridge more than 4.5 mm. Tall shells **branch like a tree**: a few posts, at the
+corners and where walls cross, stand on the floor; within 12 mm of the ceiling
+they branch out at 45°, along the walls and through the walls they cross, into a
+continuous band under the ceiling. The lower part of a tall support is posts and
+air.
+
 | Feature | Value |
 | --- | --- |
-| Fin wall | 0.8 mm thick (two lines of a 0.4 mm nozzle), vertical |
-| Fin-to-part clearance | 0.2 mm everywhere |
-| Contact tines | 0.2 mm tall (one layer at 0.2 mm), 0.6 mm wide, every ~2 mm along the fin's top; also under fins that stand on the part |
-| Wall tines | where a fin end meets a part wall: 8 tines near the fin's base (every 2nd layer), then one every 5 layers |
-| Fin top | rounded corners (up to 1 mm radius); contact tines sit on the flat crest |
-| Flared foot | elliptical, 1 mm thick, 2.8 mm wide, 1.5 mm past each fin end, only under fins that start on the build plate, and kept 0.2 mm from the part |
-| Fins standing on the part | no foot, only the wall and its tines |
+| Wall | 0.8 mm thick (two lines of a 0.4 mm nozzle), vertical; 0.45 mm (one line) inside holes |
+| Shell | walls along the area's outline, inner walls at most 4.5 mm apart, cross walls every 12 mm under tall shells |
+| Branching | in shells taller than 4 mm: posts 2.4 mm wide (cross-shaped where walls cross) stand on the floor and branch at 45° from at most 12 mm below the ceiling into an unbroken band, at least 1.5 mm deep, under it; posts are added until every point of the band is reached |
+| Gap to the part | one layer (0.16 mm) above and below, 0.2 mm sideways |
+| Contact tines | 0.16 mm tall (one layer), 0.6 mm wide, every ~2 mm along the wall's top; also under walls and posts that stand on the part |
+| Wall tines | where a wall end meets a part wall: 8 tines near its base (every 2nd layer), then one every 5 layers, on whole layers |
+| Wall top | rounded corners (up to 1 mm radius); contact tines sit on the flat crest |
+| Flared foot | elliptical, 0.52 mm thick (three layers: 0.2 + 0.16 + 0.16), 2.8 mm wide, 1.5 mm past each plate contact, only under walls that start on the build plate, and kept 0.2 mm from the part |
+| Walls standing on the part | no foot, only the wall and its tines |
+| Holes | horizontal round holes up to 7 mm across print unsupported; 7–10 mm holes get one thin wall along their axis, with tines; larger openings get a shell. The Body's 7.4 mm threaded holes have no room for a wall 0.2 mm clear of the thread crests, so they print unsupported |
 
-**Print at 0.2 mm layers.** The tines are sized to one 0.2 mm layer. At the 0.16 mm
-the repo recommends, they span about 1.25 layers. That still works, but they bond
-a little more.
+**Print at 0.16 mm layers with a 0.2 mm first layer** (the usual 0.16 mm profile in
+Bambu Studio, OrcaSlicer and PrusaSlicer). The tines and gaps are one 0.16 mm layer,
+and the wall tines sit on whole layers of that grid.
 
 ## Regenerating
 

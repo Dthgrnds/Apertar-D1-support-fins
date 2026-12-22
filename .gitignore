@@ -2,5 +2,3 @@ repo/
 tmp/
 __pycache__/
 .DS_Store
-# over GitHub's 100 MB limit: attached to the Releases page instead
-output/STEP/Body - supported.step
