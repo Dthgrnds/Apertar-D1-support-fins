@@ -1,4 +1,4 @@
-# Apertar D1 – parts with built-in support fins
+# Apertar D1 – parts with built-in supports and printed threads
 
 Each file is one part **already in print orientation** (the orientations in
 [upstream repo's](https://github.com/Apertar-Studio/Apertar-D1) `Print Orientations`), standing on z = 0, with its supports modelled in.
@@ -17,36 +17,59 @@ originals in the upstream repo's `STL` folder.
 
 ## The supports
 
-Under each overhang that needs support stands a hollow **shell**: thin walls along
-the outline of the area, with inner walls only where the ceiling would otherwise
-bridge more than 4.5 mm. Tall shells **branch like a tree**: a few posts, at the
-corners and where walls cross, stand on the floor; within 12 mm of the ceiling
-they branch out at 45°, along the walls and through the walls they cross, into a
-continuous band under the ceiling. The lower part of a tall support is posts and
-air.
+Under each overhang that needs support stands a **box of single-line walls**: one
+closed wall along the outline of the area, a few inner walls only where the ceiling
+would otherwise bridge more than 10 mm, and, under boxes taller than 15 mm, a cross
+wall every 25 mm to brace them. Every wall is one 0.45 mm line, so a slicer prints it
+as a single extrusion.
 
 | Feature | Value |
 | --- | --- |
-| Wall | 0.8 mm thick (two lines of a 0.4 mm nozzle), vertical; 0.45 mm (one line) inside holes |
-| Shell | walls along the area's outline, inner walls at most 4.5 mm apart, cross walls every 12 mm under tall shells |
-| Branching | in shells taller than 4 mm: posts 2.4 mm wide (cross-shaped where walls cross) stand on the floor and branch at 45° from at most 12 mm below the ceiling into an unbroken band, at least 1.5 mm deep, under it; posts are added until every point of the band is reached |
-| Gap to the part | one layer (0.16 mm) above and below, 0.2 mm sideways |
-| Contact tines | 0.16 mm tall (one layer), 0.6 mm wide, every ~2 mm along the wall's top; also under walls and posts that stand on the part |
-| Wall tines | where a wall end meets a part wall: 8 tines near its base (every 2nd layer), then one every 5 layers, on whole layers |
+| Wall | 0.45 mm thick (one line of a 0.4 mm nozzle), vertical |
+| Box | a closed wall along the area's outline, inner walls at most 10 mm apart, cross walls every 25 mm under boxes taller than 15 mm |
+| Gap to the part | two layers (0.32 mm) above and below, 0.2 mm sideways |
+| Contact tines | span the 0.32 mm gap, 0.6 mm wide, every ~2 mm along the wall's top; also under walls that stand on the part |
+| Wall tines | where a wall end meets a part wall: 0.16 mm tall (one layer), 0.45 mm wide, 8 near its base (every 2nd layer), then one every 5 layers, on whole layers |
 | Wall top | rounded corners (up to 1 mm radius); contact tines sit on the flat crest |
 | Flared foot | elliptical, 0.52 mm thick (three layers: 0.2 + 0.16 + 0.16), 2.8 mm wide, 1.5 mm past each plate contact, only under walls that start on the build plate, and kept 0.2 mm from the part |
 | Walls standing on the part | no foot, only the wall and its tines |
-| Holes | horizontal round holes up to 7 mm across print unsupported; 7–10 mm holes get one thin wall along their axis, with tines; larger openings get a shell. The Body's 7.4 mm threaded holes have no room for a wall 0.2 mm clear of the thread crests, so they print unsupported |
+| Holes | horizontal round holes up to 7 mm across print unsupported; 7–10 mm holes get one thin wall along their axis, with tines; larger openings get a box. Threaded holes get no support |
+| Key plates (Body) | in each round opening through the Body's rear wall, the support carries a 2.7 mm plate across the opening just inside its mouth, with a vertical slot (1.2 mm wide, 1.5 mm deep) in its outer face: put a small flat screwdriver in the slot and twist to break the support loose. The shallow step at the mouth of these openings is left unsupported, so the slot stays reachable |
 
 **Print at 0.16 mm layers with a 0.2 mm first layer** (the usual 0.16 mm profile in
-Bambu Studio, OrcaSlicer and PrusaSlicer). The tines and gaps are one 0.16 mm layer,
-and the wall tines sit on whole layers of that grid.
+Bambu Studio, OrcaSlicer and PrusaSlicer). The gaps are two 0.16 mm layers, and the
+wall tines sit on whole layers of that grid.
+
+## Threads in the Body
+
+The Body's 20 heat-insert holes are replaced by **printed UNC threads**, so 3/8"
+to 1/4" thread adapters (or 1/4" screws) go straight in:
+
+| Holes | Thread | Depth |
+| --- | --- | --- |
+| bottom (4) | 3/8"-16 | 10 mm |
+| sides, front, middle two of each side (4) | 3/8"-16 | 11.8 mm |
+| sides, rear (2 a side) | 3/8"-16 | left 10 and 9 mm; right 5.5 and 4 mm, where the hole opens into the Body's inside |
+| top, front V, inner two (2) | 3/8"-16 | 12 mm |
+| sides, front, top and bottom corner holes (2 a side) | 1/4"-20 | 12 mm |
+| top, front V, outer two (2) | 1/4"-20 | 12 mm |
+
+The six 1/4"-20 holes sit too close to other features for 3/8": a 3/8" thread
+would break into the top-front recess (outer top holes) or leave 0.5 mm of wall to
+the front-plate screw holes (side corner holes).
+
+The threads are **snug**: printed at basic size, with a 0.6 mm lead-in chamfer, to be
+cleaned up with a 3/8"-16 or 1/4"-20 tap. They are modelled as flat facets, 16 a
+turn, which sit up to 0.08 mm inside the true thread. Every hole keeps at least
+1.1 mm of wall outside the thread. Threaded holes get no supports.
 
 ## Regenerating
 
 ```
 uv run tools/fins.py tmp/oriented/<part>_oriented.stl supports/<part>.json
+    # the Body: add --threads supports/body_threads.json --key-slots
 uv run tools/check_fins.py tmp/oriented/<part>_oriented.stl supports/<part>.json
+uv run tools/check_threads.py tmp/oriented/body_oriented.stl             # the Body's threads
 cad run src/exports.py "<Part Name>"
 ```
 

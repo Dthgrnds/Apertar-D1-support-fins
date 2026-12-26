@@ -1,31 +1,33 @@
 # /// script
 # dependencies = ["trimesh", "numpy", "scipy", "networkx", "shapely", "embreex", "rtree"]
 # ///
-"""Generate break-away support shells for a part standing in print orientation.
+"""Generate break-away support boxes for a part standing in print orientation.
 
 Reads an oriented mesh (z = 0 is the build plate) and writes a JSON description of
 the support walls, their contact tines and their flared feet, which
 src/supported.py turns into solids next to the part.
 
 Concept:
-  * under each overhang that needs support, a hollow shell: thin vertical walls
-    along the outline of the area, with inner walls only where the ceiling would
-    otherwise bridge more than WALL_PITCH,
-  * tall shells branch like a tree: a few posts, at corners and crossings, carry
-    everything; the rest of each wall hangs from them at 45 degrees, along the wall
-    itself or through the walls it crosses, and a continuous band runs under the
-    ceiling,
-  * the walls stop one layer (VGAP) below the part and CLEARANCE beside it;
-    narrow contact tines, one layer tall, bridge that gap so only they touch,
+  * under each overhang that needs support, a box of single-line vertical walls
+    (FIN_T, one extrusion): a closed wall along the outline of the area, a few inner
+    walls only where the ceiling would otherwise bridge more than WALL_PITCH, and,
+    under tall boxes, a cross wall every STATION to brace them,
+  * the walls stop two layers (VGAP) below the part and CLEARANCE beside it;
+    narrow contact tines bridge that gap so only they touch,
   * walls that end beside a part wall are tied to it by tines: TINES_NEAR_BASE
     close together near the base, then one every UPPER_TINE_EVERY layers,
   * walls have rounded top corners,
   * walls that start on the build plate stand on a wide elliptical foot, BASE_T
     thick; walls standing on the part get no foot, only tines underneath,
   * horizontal holes up to HOLE_OK across print unsupported; larger ones up to
-    HOLE_MAX get one thin wall along their axis, with the same tines.
+    HOLE_MAX get one thin wall along their axis, with the same tines,
+  * threaded holes (--threads THREADS.json) get no support,
+  * with --key-slots, the supports in round openings through the rear wall (the
+    part's -Y face) get a key plate at the opening's mouth: a wall KEY_T thick
+    across the opening with a vertical slot in its outer face, for a flat
+    screwdriver to twist the support loose.
 
-usage: uv run tools/fins.py ORIENTED.stl OUT.json
+usage: uv run tools/fins.py ORIENTED.stl OUT.json [--threads THREADS.json] [--key-slots]
 """
 import json
 import math
@@ -43,19 +45,25 @@ from shapely.ops import nearest_points, unary_union
 LAYER = 0.16            # layer height the tines are sized for
 FIRST_LAYER = 0.2       # first layer height (the slicers' default with 0.16 layers)
 CLEARANCE = 0.2         # support-to-part gap, sideways
-VGAP = LAYER            # support-to-part gap above and below: one layer
-TINE_H = LAYER          # tine height: one layer
+VGAP = 2 * LAYER        # support-to-part gap above and below: two layers
+TINE_H = LAYER          # wall tine height: one layer
 TINE_W = 0.6            # tine width (spec: 0.4-0.8)
 TINES_NEAR_BASE = 8     # wall tines in the wall's lowest part (spec: 7-8)
 BASE_TINE_EVERY = 2     # ... one every 2 layers there
 UPPER_TINE_EVERY = 5    # above that, one wall tine every 5 layers
 BASE_T = FIRST_LAYER + 2 * LAYER   # flared foot: three layers
 # ---- choices the spec leaves open -----------------------------------------------
-FIN_T = 0.8             # wall: two lines of a 0.4 mm nozzle
+FIN_T = 0.45            # wall: one line of a 0.4 mm nozzle
 HOLE_FIN_T = 0.45       # wall inside a hole: one line
-WALL_PITCH = 4.5        # walls of a shell at most this far apart (the ceiling bridges)
+WALL_PITCH = 10.0       # walls of a box at most this far apart (the ceiling bridges)
 SHELL_MIN_W = 3.0       # narrower areas get one wall down the middle
-STATION = 12.0          # cross walls under tall shells at most this far apart
+STATION = 25.0          # cross walls under tall boxes at most this far apart
+STATION_MIN_H = 15.0    # ... under boxes taller than this
+CONTACT_W = 0.8         # top and bottom tines at most this wide across a thick wall
+KEY_T = 2.7             # key plate thickness
+KEY_SLOT_W = 1.2        # its screwdriver slot: width
+KEY_SLOT_D = 1.5        # ... and depth into the plate's outer face
+REAR_WALL_Y = -59.5     # openings whose supports lie in front of this get key plates
 POST_W = 2.4            # post width, along the wall
 TOP_BAND = 1.5          # solid band under the ceiling, above the branches
 BRANCH_D = 12.0         # branches start at most this far below the ceiling; lower, only posts
@@ -66,7 +74,7 @@ BASE_FLARE = 1.5        # foot reaches this far past the wall's plate contact
 BASE_W = 2.8            # foot width across the wall
 OVERHANG_DEG = 45.0     # faces flatter than this from horizontal need support
 CANTILEVER = 1.0        # a ledge this wide prints unsupported
-BRIDGE_MAX = 5.0        # a ceiling held on both sides bridges this far
+BRIDGE_MAX = 5.0        # a ceiling held on both sides bridges this far (needs no support)
 MIN_FIN_H = 0.6         # shorter walls than this are not made
 MAX_TINE_GAP = 0.8      # tines longer than this are not made
 HOLE_OK = 7.0           # a horizontal round hole this wide prints unsupported
@@ -340,6 +348,7 @@ class FinMaker:
         self.bases = []
         self.pending = []
         self.t = FIN_T
+        self.slot_at = None
 
     def probes(self, p, u, v, along):
         """points around a wall slab at p: centre, then its sides and ends, CLEARANCE out."""
@@ -492,7 +501,7 @@ class FinMaker:
                 if prof2.geom_type == "Polygon" and prof2.area > 0.6 * prof.area:
                     prof = prof2
         self.pending.append(dict(a=a, u=u, prof=prof, lo=lo, hi=hi, r=r, faces=faces,
-                                 t=self.t, kind=kind))
+                                 t=self.t, kind=kind, slot_at=self.slot_at))
 
     def finish_region(self, branch):
         """branch the region's walls into a tree, then cut each clear of the part
@@ -504,9 +513,9 @@ class FinMaker:
             cut = [(w, w["prof"], []) for w in walls]
         for w, prof, cols in cut:
             self.t = w["t"]
-            self.emit(w["a"], w["u"], prof, w["faces"], w["r"], cols)
+            self.emit(w["a"], w["u"], prof, w["faces"], w["r"], cols, w["kind"], w.get("slot_at"))
 
-    def emit(self, a, u, prof, faces, r, foot_pts):
+    def emit(self, a, u, prof, faces, r, foot_pts, kind="inner", slot_at=None):
         prof = self.clear_profile(a, u, prof)
         if prof is None:
             return
@@ -515,8 +524,13 @@ class FinMaker:
         self.fins.append(dict(o=a.tolist(), u=u.tolist(), t=self.t,
                               poly=[list(map(float, c)) for c in prof.exterior.coords[:-1]]))
         fi = len(self.fins) - 1
+        if kind == "key" and lo + KEY_SLOT_W <= slot_at <= hi - KEY_SLOT_W:
+            # the slot: vertical, at the opening's centre, in the face toward -Y
+            # (the wall's local +normal is (u.y, -u.x))
+            side = 1.0 if u[0] > 0 else -1.0       # normal . (0, -1) = u.x
+            self.fins[-1]["slot"] = dict(s=float(slot_at), w=KEY_SLOT_W, d=KEY_SLOT_D, side=side)
         n_boxes = len(self.boxes)
-        t_ = self.t
+        t_ = min(self.t, CONTACT_W)
 
         # contact tines on top, on the flat crest between the rounded corners
         rr = r if r > 0.15 else 0.0
@@ -579,7 +593,7 @@ class FinMaker:
                     # 0.3 mm into the wall: its end may slope where it branches
                     s0, s1 = (e - 0.3, e + dd + 0.05) if sgn > 0 else (e - dd - 0.05, e + 0.3)
                     c = 0.5 * (s0 + s1)
-                    self.box(a, u, c, (z, z + TINE_H), s1 - s0, TINE_W, fi)
+                    self.box(a, u, c, (z, z + TINE_H), s1 - s0, min(TINE_W, self.t), fi)
         # a wall with no tine would print loose: drop it
         if not any(b["fin"] == fi for b in self.boxes[n_boxes:]):
             self.fins.pop()
@@ -944,7 +958,7 @@ def shell_walls(need, air):
             p = c + (i * W / n - W / 2) * vshort
             lines += [(a, b, "inner") for a, b in
                       clip(p - (L / 2 + 1) * ulong, p + (L / 2 + 1) * ulong, reach)]
-        if air > ARCH_MIN_FIN:
+        if air > STATION_MIN_H:
             m = int(math.ceil(L / STATION))
             for j in range(1, m):
                 p = c + (j * L / m - L / 2) * ulong
@@ -968,16 +982,52 @@ def hole_walls(need):
     return out
 
 
-def main(src, dst):
+def thread_keepout(path):
+    """(footprint, z range) of each threaded hole, grown by a millimetre: no support
+    goes in a thread."""
+    out = []
+    if not path:
+        return out
+    for h in json.load(open(path))["holes"]:
+        r = h["major"] / 2 + 1.0
+        c0, c1 = h["centre"]
+        if h["axis"] == "Z":
+            z0, z1 = sorted((h["face"], h["face"] - h["out"] * (h["depth"] + 1.0)))
+            out.append((Point(c0, c1).buffer(r), z0 - 1.0, z1 + 1.0))
+        else:
+            a0, a1 = sorted((h["face"] + h["out"] * 1.0, h["face"] - h["out"] * (h["depth"] + 1.0)))
+            fp = box(a0, c0 - r, a1, c0 + r) if h["axis"] == "X" else box(c0 - r, a0, c0 + r, a1)
+            out.append((fp, c1 - r, c1 + r))
+    return out
+
+
+def key_plate(F, need, faces):
+    """a wall KEY_T thick across a round opening, just inside its mouth, with the
+    screwdriver slot at the opening's centre."""
+    x0, y0, x1, y1 = need.bounds
+    y = y0 + CLEARANCE + KEY_T / 2 + 0.1
+    t_old = F.t
+    F.t = KEY_T
+    F.slot_at = (need.centroid.x - (x0 - 1.0))     # along the wall, from its start
+    F.fin_on_line((x0 - 1.0, y), (x1 + 1.0, y), faces, "key")
+    F.t, F.slot_at = t_old, None
+
+
+def main(src, dst, threads=None, key_slots=False):
     t0 = time.time()
     P = Part(src)
     regions = overhang_regions(P)
+    keep_out = thread_keepout(threads)
     log(f"{len(regions)} overhang regions")
     F = FinMaker(P)
     report, holes = [], []
+    todo = []
     for R in regions:
         need = needs_support(P, R)
-        if need.is_empty:
+        for fp, z0, z1 in keep_out:
+            if R["zmin"] < z1 and R["zmax"] > z0:
+                need = need.difference(fp)
+        if need.is_empty or need.area < 1.0:
             continue
         pc = need.representative_point()
         col = P.columns([[pc.x, pc.y]])[0]
@@ -990,7 +1040,30 @@ def main(src, dst):
             holes.append(dict(z=round(zt, 2), across=round(air, 2), support=False))
             log(f"  region z {R['zmin']:.2f}: horizontal hole {air:.1f} mm, prints unsupported")
             continue
+        cand = key_slots and R["flat"] < 0.5 and need.bounds[3] <= REAR_WALL_Y
+        todo.append(dict(R=R, need=need, zt=zt, air=air, hole=hole, cand=cand, keyed=False,
+                         skip=False))
+    # key plates: in each rear-wall opening, the largest supported ceiling (its bore)
+    # gets the plate, and the shallow steps in front of it (counterbores at the mouth,
+    # about a millimetre of overhang) are left free for the screwdriver
+    cands = [t for t in todo if t["cand"]]
+    for t in cands:
+        x0, y0, x1, y1 = t["need"].bounds
+        same = [u for u in cands if u["need"].bounds[0] < x1 and u["need"].bounds[2] > x0 and
+                u["R"]["zmin"] < t["R"]["zmax"] + 3 and u["R"]["zmax"] > t["R"]["zmin"] - 3]
+        if max(same, key=lambda u: u["need"].area) is t:
+            t["keyed"] = True
+            for u in same:
+                if u is not t and u["need"].bounds[3] <= y0 + 0.5:
+                    u["skip"] = True
+    for t in todo:
+        R, need, zt, air, hole, keyed = t["R"], t["need"], t["zt"], t["air"], t["hole"], t["keyed"]
+        if t["skip"]:
+            log(f"  region z {R['zmin']:.2f}: mouth of a keyed opening, left free")
+            continue
         nf = len(F.fins)
+        if keyed:
+            key_plate(F, need, R["faces"])
         if hole:
             F.t = HOLE_FIN_T
             for a, b, kind in hole_walls(need):
@@ -1002,9 +1075,10 @@ def main(src, dst):
             F.t = FIN_T
             for a, b, kind in shell_walls(need, air):
                 F.fin_on_line(a, b, R["faces"], kind)
-            F.finish_region(branch=True)
+            F.finish_region(branch=False)
         report.append(dict(z=round(R["zmin"], 2), area=round(R["fp"].area, 1),
-                           need=round(need.area, 1), hole=bool(hole), fins=len(F.fins) - nf))
+                           need=round(need.area, 1), hole=bool(hole), fins=len(F.fins) - nf,
+                           key=bool(keyed and any("slot" in f for f in F.fins[nf:]))))
         log(f"  region z {R['zmin']:.2f}-{R['zmax']:.2f} area {R['fp'].area:.1f} "
             f"needs {need.area:.1f}{' (hole %.1f mm)' % air if hole else ''} "
             f"-> {len(F.fins) - nf} walls")
@@ -1023,6 +1097,7 @@ def main(src, dst):
     out = dict(spec=dict(layer=LAYER, first_layer=FIRST_LAYER, clearance=CLEARANCE, vgap=VGAP,
                          tine_h=TINE_H, tine_w=TINE_W, fin_t=FIN_T, hole_fin_t=HOLE_FIN_T,
                          wall_pitch=WALL_PITCH, station=STATION, base_t=BASE_T,
+                         key_t=KEY_T, key_slot=[KEY_SLOT_W, KEY_SLOT_D],
                          tines_near_base=TINES_NEAR_BASE,
                          upper_tine_every_layers=UPPER_TINE_EVERY),
                fins=F.fins, tines=F.boxes, bases=bases, regions=report, holes=holes)
@@ -1032,4 +1107,6 @@ def main(src, dst):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    args = sys.argv[1:]
+    th = args[args.index("--threads") + 1] if "--threads" in args else None
+    main(args[0], args[1], threads=th, key_slots="--key-slots" in args)

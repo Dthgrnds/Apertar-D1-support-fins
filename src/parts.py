@@ -1,12 +1,18 @@
+# /// script
+# dependencies = ["cad[build123d]"]
+# ///
 """Apertar D1 parts, turned to the print orientation shown in repo/Print Orientations.
 
-Each part stands on its print face at z = 0, centred on the origin in X and Y.
+Each part stands on its print face at z = 0, centred on the origin in X and Y. The
+Body's heat-insert holes are recut as 3/8"-16 threads (src/threads.py).
 """
 from pathlib import Path
 
 import build123d as bd
 from cad import model, xbf
-from cad.build123d import leaves
+from cad.build123d import leaves, memo
+
+from threads import thread_holes
 
 HERE = Path(__file__).resolve().parent
 VENDOR = HERE / "../vendor"
@@ -24,8 +30,14 @@ ORIENT = {
 COLOR = "#d9772b"
 
 
-def oriented_part(name: str) -> bd.Shape:
-    """The part's solids, turned to print orientation and seated on z = 0."""
+@memo
+def _threaded_body(shape: bd.Shape) -> bd.Shape:
+    return thread_holes(shape)[0]
+
+
+def oriented_part(name: str, threaded: bool = True) -> bd.Shape:
+    """The part's solids, turned to print orientation and seated on z = 0 (the Body
+    with its printed threads, unless threaded is False)."""
     tree = xbf.read(VENDOR / f"{name}.xbf")
     solids = [s for leaf in leaves(tree) for s in leaf.solids()]
     shape = bd.Compound(children=solids) if len(solids) > 1 else solids[0]
@@ -35,6 +47,8 @@ def oriented_part(name: str) -> bd.Shape:
         shape = shape.rotate(axis, rot[1])
     bb = shape.bounding_box()
     shape = shape.translate((-(bb.min.X + bb.max.X) / 2, -(bb.min.Y + bb.max.Y) / 2, -bb.min.Z))
+    if name == "Body" and threaded:
+        shape = _threaded_body(shape)
     shape.label = name
     shape.color = COLOR
     return shape

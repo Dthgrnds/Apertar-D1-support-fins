@@ -1,9 +1,13 @@
+# /// script
+# dependencies = ["cad[build123d]"]
+# ///
 """Apertar D1 parts in print orientation with break-away support fins.
 
-The supports come from tools/fins.py (supports/<part>.json): hollow shells of thin
-walls that branch at 45 degrees under the overhang and stop one layer (0.16 mm)
-below and 0.2 mm beside the part, one-layer contact tines across that gap, rounded
-top corners, and an elliptical three-layer foot under walls that start on the plate.
+The supports come from tools/fins.py (supports/<part>.json): boxes of single-line
+walls under the overhang that stop two layers (0.32 mm) below and 0.2 mm beside the
+part, contact tines across that gap, rounded top corners, and an elliptical
+three-layer foot under walls that start on the plate. Supports in the round
+openings of the Body's rear wall carry a key plate with a screwdriver slot.
 """
 import json
 import math
@@ -35,6 +39,15 @@ def support_solids(json_name: str) -> bd.Compound:
     for f in data["fins"]:
         face = bd.Polygon(*[tuple(p) for p in f["poly"]], align=None)
         fin = bd.extrude(_plane(f["o"], f["u"]) * face, amount=f["t"] / 2, both=True)
+        if "slot" in f:
+            # a key plate: a vertical screwdriver slot in its outer face
+            sl = f["slot"]
+            z0 = min(p[1] for p in f["poly"]) - 1
+            z1 = max(p[1] for p in f["poly"]) + 1
+            n = sl["side"] * (f["t"] / 2 - sl["d"] / 2 + 0.05)
+            cutter = _plane(f["o"], f["u"]) * bd.Pos(sl["s"], (z0 + z1) / 2, n) * \
+                bd.Box(sl["w"], z1 - z0, sl["d"] + 0.1)
+            fin = fin - cutter
         solids.append(fin)
     for t in data["tines"]:
         ang = math.degrees(math.atan2(t["u"][1], t["u"][0]))

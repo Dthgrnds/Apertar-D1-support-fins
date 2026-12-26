@@ -7,7 +7,7 @@ usage: uv run tools/check_fins.py ORIENTED.stl FINS.json [--plant]
 --plant moves one wall 0.15 mm toward the part, to see the clearance check fail.
 
 Clearance is measured with z stretched by clearance/vgap (from the JSON's spec), so
-the one-layer gap above and below a wall and the sideways gap are judged alike.
+the gap above and below a wall and the sideways gap are judged alike.
 """
 import json
 import math
@@ -182,8 +182,8 @@ def main(stl, js, plant=False):
                                                        (g.min(), np.median(g), g.max())]
     per_fin = np.bincount([t["fin"] for t in tines], minlength=len(fins)) if tines else np.zeros(len(fins))
     res["fins without any tine"] = int((per_fin == 0).sum())
-    wall = [t for t in tines if abs(t["size"][2] - spec["tine_h"]) < 1e-6
-            and t["size"][1] == spec["tine_w"] and t["size"][0] < spec["tine_w"]]
+    # wall tines are the one-layer ones (top and bottom tines span the taller gap)
+    wall = [t for t in tines if abs(t["size"][2] - spec["tine_h"]) < 1e-6]
     allsup = trimesh.util.concatenate([fin_mesh(f) for f in fins] + [foot_mesh(b) for b in feet]) \
         if fins else trimesh.Trimesh()
     hang = [L for _, L in hanging_edges(fins, part, allsup)]

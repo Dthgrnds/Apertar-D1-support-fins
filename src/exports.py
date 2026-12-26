@@ -1,3 +1,6 @@
+# /// script
+# dependencies = ["cad[build123d]"]
+# ///
 """Write the supported parts: STEP, STL and 3MF, in print orientation.
 
 usage: cad run src/exports.py [part name ...]
