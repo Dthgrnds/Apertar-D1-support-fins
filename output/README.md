@@ -29,11 +29,11 @@ as a single extrusion.
 | --- | --- |
 | Wall | 0.45 mm thick (one line of a 0.4 mm nozzle), vertical |
 | Box | walls along the area's outline, but none beside a wall of the model; inner walls at most 10 mm apart, cross walls every 25 mm under boxes taller than 15 mm |
-| Gap to the part | two layers (0.32 mm) above and below, 0.2 mm sideways |
+| Gap to the part | two layers (0.32 mm) above and below, 0.3 mm sideways |
 | Contact tines | span the 0.32 mm gap, 0.4 mm wide, about one per cm along the wall's top (at least one a wall); also under walls that stand on the part |
 | Wall tines | where a wall end meets a part wall: 0.16 mm tall (one layer), 0.4 mm wide, 3 near its base (every 3rd layer), then about one per cm of height, on whole layers |
 | Wall top | rounded corners (up to 1 mm radius); contact tines sit on the flat crest |
-| Flared foot | elliptical, 0.52 mm thick (three layers: 0.2 + 0.16 + 0.16), 2.8 mm wide, 1.5 mm past each plate contact, only under walls that start on the build plate, and kept 0.2 mm from the part |
+| Flared foot | elliptical, 0.52 mm thick (three layers: 0.2 + 0.16 + 0.16), 2.8 mm wide, 1.5 mm past each plate contact, only under walls that start on the build plate, and kept 0.3 mm from the part |
 | Walls standing on the part | no foot, only the wall and its tines |
 | Holes | horizontal round holes up to 7 mm across print unsupported; 7–10 mm holes get one thin wall along their axis, with tines; larger openings get a box. Threaded holes get no support |
 | Key plates (Body) | in each round opening through the Body's rear wall, the support carries a 2.7 mm plate across the opening just inside its mouth, with a vertical slot (1.2 mm wide, 1.5 mm deep) in its outer face: put a small flat screwdriver in the slot and twist to break the support loose. The shallow step at the mouth of these openings is left unsupported, so the slot stays reachable |

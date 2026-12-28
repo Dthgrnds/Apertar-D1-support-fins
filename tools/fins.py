@@ -45,7 +45,7 @@ from shapely.ops import nearest_points, unary_union
 # ---- spec -----------------------------------------------------------------------
 LAYER = 0.16            # layer height the tines are sized for
 FIRST_LAYER = 0.2       # first layer height (the slicers' default with 0.16 layers)
-CLEARANCE = 0.2         # support-to-part gap, sideways
+CLEARANCE = 0.3         # support-to-part gap, sideways (0.2 stuck to ABS-GF walls)
 VGAP = 2 * LAYER        # support-to-part gap above and below: two layers
 TINE_H = LAYER          # wall tine height: one layer
 TINE_W = 0.4            # tine width (spec: 0.4-0.8; the smallest, they grip ABS-GF hard)
@@ -85,7 +85,7 @@ OUTLINE_TOL = 0.06      # wall outlines are simplified this far, toward the insi
 STEP = 0.25             # sampling step along a wall
 DEBUG_BRANCH = False   # log the tree step (tools debugging)
 RES = 0.25              # raster step of the bridging test
-ZS = CLEARANCE / VGAP   # z stretch that turns the (0.2, 0.2, 0.16) gap into a sphere
+ZS = CLEARANCE / VGAP   # z stretch that makes the sideways and vertical gaps read alike
 
 
 def log(*a):

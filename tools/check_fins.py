@@ -17,7 +17,7 @@ import numpy as np
 import trimesh
 from shapely.geometry import Point, Polygon
 
-CLEAR_TOL = 0.03      # mesh chord + sampling allowance on the 0.2 mm clearance
+CLEAR_TOL = 0.03      # mesh chord + sampling allowance on the clearance
 MAX_REST = 0.8        # a downward edge this close above the part rests on it (via tines)
 
 
@@ -152,12 +152,12 @@ def main(stl, js, plant=False):
     fin_min = np.array(fin_min)
     res["fins"] = len(fins)
     res["fin clearance min (mm)"] = round(float(fin_min.min()), 3) if len(fins) else None
-    res["fins closer than 0.2 mm"] = int((fin_min < 0.2 - CLEAR_TOL).sum())
+    res["fins closer than the clearance"] = int((fin_min < spec["clearance"] - CLEAR_TOL).sum())
     # feet keep their clearance
     foot_min = [clearance(part, pq, surface_points(foot_mesh(b), 4), zs).min() for b in feet]
     res["feet"] = len(feet)
     res["foot clearance min (mm)"] = round(float(min(foot_min)), 3) if feet else None
-    res["feet closer than 0.2 mm"] = int(sum(d < 0.2 - 0.005 for d in foot_min))
+    res["feet closer than the clearance"] = int(sum(d < spec["clearance"] - 0.005 for d in foot_min))
     # tines touch the part and their fin
     loose_part, loose_fin, gaps = 0, 0, []
     fin_meshes = {}
@@ -203,7 +203,7 @@ def main(stl, js, plant=False):
         hs = [max(p[1] for p in f["poly"]) - min(p[1] for p in f["poly"]) for f in fins]
         res["fin height max (mm)"] = round(max(hs), 2)
     print(json.dumps(res, indent=1))
-    bad = res["fins closer than 0.2 mm"] + res["feet closer than 0.2 mm"] + loose_part + loose_fin \
+    bad = res["fins closer than the clearance"] + res["feet closer than the clearance"] + loose_part + loose_fin \
         + res["fins without any tine"] + len(hang)
     print("FAILED" if bad else "OK")
     return 1 if bad else 0
