@@ -9,7 +9,8 @@ src/supported.py turns into solids next to the part.
 
 Concept:
   * under each overhang that needs support, a box of single-line vertical walls
-    (FIN_T, one extrusion): a closed wall along the outline of the area, a few inner
+    (FIN_T, one extrusion): a wall along the outline of the area, except where the
+    part's own wall stands beside it and holds that edge of the ceiling, a few inner
     walls only where the ceiling would otherwise bridge more than WALL_PITCH, and,
     under tall boxes, a cross wall every STATION to brace them,
   * the walls stop two layers (VGAP) below the part and CLEARANCE beside it;
@@ -47,10 +48,10 @@ FIRST_LAYER = 0.2       # first layer height (the slicers' default with 0.16 lay
 CLEARANCE = 0.2         # support-to-part gap, sideways
 VGAP = 2 * LAYER        # support-to-part gap above and below: two layers
 TINE_H = LAYER          # wall tine height: one layer
-TINE_W = 0.6            # tine width (spec: 0.4-0.8)
-TINES_NEAR_BASE = 8     # wall tines in the wall's lowest part (spec: 7-8)
-BASE_TINE_EVERY = 2     # ... one every 2 layers there
-UPPER_TINE_EVERY = 5    # above that, one wall tine every 5 layers
+TINE_W = 0.4            # tine width (spec: 0.4-0.8; the smallest, they grip ABS-GF hard)
+TINES_NEAR_BASE = 3     # wall tines in the wall's lowest part
+BASE_TINE_EVERY = 3     # ... one every 3 layers there
+UPPER_TINE_EVERY = 62   # above that, one wall tine every 62 layers (about 1 cm)
 BASE_T = FIRST_LAYER + 2 * LAYER   # flared foot: three layers
 # ---- choices the spec leaves open -----------------------------------------------
 FIN_T = 0.45            # wall: one line of a 0.4 mm nozzle
@@ -59,7 +60,7 @@ WALL_PITCH = 10.0       # walls of a box at most this far apart (the ceiling bri
 SHELL_MIN_W = 3.0       # narrower areas get one wall down the middle
 STATION = 25.0          # cross walls under tall boxes at most this far apart
 STATION_MIN_H = 15.0    # ... under boxes taller than this
-CONTACT_W = 0.8         # top and bottom tines at most this wide across a thick wall
+CONTACT_W = 0.45        # top and bottom tines at most this wide across a thick wall
 KEY_T = 2.7             # key plate thickness
 KEY_SLOT_W = 1.2        # its screwdriver slot: width
 KEY_SLOT_D = 1.5        # ... and depth into the plate's outer face
@@ -68,7 +69,8 @@ POST_W = 2.4            # post width, along the wall
 TOP_BAND = 1.5          # solid band under the ceiling, above the branches
 BRANCH_D = 12.0         # branches start at most this far below the ceiling; lower, only posts
 ARCH_MIN_FIN = 4.0      # walls shorter than this do not branch
-TOP_TINE_PITCH = 2.0    # contact tines along the wall's top (and bottom)
+TOP_TINE_PITCH = 10.0   # contact tines along the wall's top (and bottom): about one a cm
+ADJ_PROBE = 0.5         # an outline wall with the part's wall this far past its gap is dropped
 TOP_ROUND = 1.0         # radius of the rounded top corners
 BASE_FLARE = 1.5        # foot reaches this far past the wall's plate contact
 BASE_W = 2.8            # foot width across the wall
@@ -926,7 +928,36 @@ def clip(p, q, area):
     return out
 
 
-def shell_walls(need, air):
+def beside_part_wall(P, p, q, inside, faces):
+    """is the part's wall standing just past the outline segment p-q (on the side away
+    from `inside`), up to the ceiling? Then that edge of the ceiling is held, and a
+    support wall there would only stick to the part."""
+    p, q = np.asarray(p, float), np.asarray(q, float)
+    L = np.linalg.norm(q - p)
+    if L < 1e-6:
+        return False
+    u = (q - p) / L
+    n = np.array([u[1], -u[0]])
+    mid = 0.5 * (p + q)
+    if inside.contains(Point(*(mid + 0.2 * n))):
+        n = -n                              # point n away from the area
+    k = max(2, int(L / 1.0))
+    ts = (np.arange(k) + 0.5) / k * L
+    at = np.array([p + t * u for t in ts])
+    d0 = FIN_T / 2 + CLEARANCE + ADJ_PROBE
+    cols = P.columns(np.vstack([at, at + d0 * n, at + (d0 + 0.8) * n]))
+    held = 0
+    for j in range(k):
+        _, zt = region_hit(cols[j], faces)
+        if zt is None:
+            continue
+        # solid part 1 mm below the ceiling, just past the wall's gap
+        held += any(free_interval(c, zt - 1.0) is None and len(c) % 2 == 0
+                    for c in (cols[k + j], cols[2 * k + j]))
+    return held >= 0.6 * k
+
+
+def shell_walls(need, air, P=None, faces=None):
     """wall lines (a, b, kind) of a hollow shell under a footprint: its outline,
     inner walls where the ceiling would bridge too far, and, under tall shells,
     cross walls every STATION."""
@@ -951,6 +982,8 @@ def shell_walls(need, air):
                 cs = np.array(ring.coords)
                 for p, q in zip(cs[:-1], cs[1:]):
                     if np.linalg.norm(q - p) > 0.8:
+                        if P is not None and beside_part_wall(P, p, q, poly, faces):
+                            continue
                         lines.append((p, q, "outline"))
         reach = g.buffer(-0.05)
         n = int(math.ceil(W / WALL_PITCH))
@@ -1073,7 +1106,7 @@ def main(src, dst, threads=None, key_slots=False):
                               fins=len(F.fins) - nf))
         else:
             F.t = FIN_T
-            for a, b, kind in shell_walls(need, air):
+            for a, b, kind in shell_walls(need, air, P, R["faces"]):
                 F.fin_on_line(a, b, R["faces"], kind)
             F.finish_region(branch=False)
         report.append(dict(z=round(R["zmin"], 2), area=round(R["fp"].area, 1),

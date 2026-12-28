@@ -17,19 +17,21 @@ originals in the upstream repo's `STL` folder.
 
 ## The supports
 
-Under each overhang that needs support stands a **box of single-line walls**: one
-closed wall along the outline of the area, a few inner walls only where the ceiling
-would otherwise bridge more than 10 mm, and, under boxes taller than 15 mm, a cross
+Under each overhang that needs support stands a **box of single-line walls**: a wall
+along the outline of the area, except where the model's own wall stands beside it
+(that edge of the ceiling is already held, and a support wall there would only stick
+to the model), a few inner walls only where the ceiling would otherwise bridge more
+than 10 mm, and, under boxes taller than 15 mm, a cross
 wall every 25 mm to brace them. Every wall is one 0.45 mm line, so a slicer prints it
 as a single extrusion.
 
 | Feature | Value |
 | --- | --- |
 | Wall | 0.45 mm thick (one line of a 0.4 mm nozzle), vertical |
-| Box | a closed wall along the area's outline, inner walls at most 10 mm apart, cross walls every 25 mm under boxes taller than 15 mm |
+| Box | walls along the area's outline, but none beside a wall of the model; inner walls at most 10 mm apart, cross walls every 25 mm under boxes taller than 15 mm |
 | Gap to the part | two layers (0.32 mm) above and below, 0.2 mm sideways |
-| Contact tines | span the 0.32 mm gap, 0.6 mm wide, every ~2 mm along the wall's top; also under walls that stand on the part |
-| Wall tines | where a wall end meets a part wall: 0.16 mm tall (one layer), 0.45 mm wide, 8 near its base (every 2nd layer), then one every 5 layers, on whole layers |
+| Contact tines | span the 0.32 mm gap, 0.4 mm wide, about one per cm along the wall's top (at least one a wall); also under walls that stand on the part |
+| Wall tines | where a wall end meets a part wall: 0.16 mm tall (one layer), 0.4 mm wide, 3 near its base (every 3rd layer), then about one per cm of height, on whole layers |
 | Wall top | rounded corners (up to 1 mm radius); contact tines sit on the flat crest |
 | Flared foot | elliptical, 0.52 mm thick (three layers: 0.2 + 0.16 + 0.16), 2.8 mm wide, 1.5 mm past each plate contact, only under walls that start on the build plate, and kept 0.2 mm from the part |
 | Walls standing on the part | no foot, only the wall and its tines |
